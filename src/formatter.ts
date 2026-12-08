@@ -107,12 +107,56 @@ class Formatter {
     if (node && (node as any)._semicolonHandled) return formatted;
     const mode = this.config.whitespace.insertSemicolons;
     if (mode === 'insert') {
-      return formatted + this.semicolonStr();
+      return this.appendBeforeLineComment(formatted, this.semicolonStr());
     }
     if (mode === 'asis' && node && (node as any)._hasSemicolon) {
-      return formatted + this.semicolonStr();
+      return this.appendBeforeLineComment(formatted, this.semicolonStr());
     }
     return formatted;
+  }
+
+  /**
+   * Find where a trailing `--` line comment starts on a single line of
+   * formatted SQL, skipping string literals, quoted/bracketed identifiers and
+   * block comments. Returns -1 when the line has no trailing line comment.
+   */
+  private lineCommentStart(line: string): number {
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === "'" || ch === '"' || ch === '[') {
+        const close = ch === '[' ? ']' : ch;
+        i++;
+        while (i < line.length) {
+          if (line[i] === close) {
+            if (line[i + 1] === close) { i += 2; continue; } // doubled = escaped
+            break;
+          }
+          i++;
+        }
+      } else if (ch === '/' && line[i + 1] === '*') {
+        const end = line.indexOf('*/', i + 2);
+        if (end === -1) return -1;
+        i = end + 1;
+      } else if (ch === '-' && line[i + 1] === '-') {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /**
+   * Append text (a semicolon, a closing parenthesis) to the end of formatted
+   * SQL. If the last line ends in a `--` comment, the text goes before the
+   * comment so it is not commented out.
+   */
+  private appendBeforeLineComment(formatted: string, suffix: string): string {
+    if (suffix.startsWith('\n')) return formatted + suffix;
+    const nl = formatted.lastIndexOf('\n');
+    const lastLine = formatted.slice(nl + 1);
+    const at = this.lineCommentStart(lastLine);
+    if (at === -1) return formatted + suffix;
+    const code = lastLine.slice(0, at).trimEnd();
+    return formatted.slice(0, nl + 1) + code + suffix + ' ' + lastLine.slice(at);
   }
 
   private padToWidth(s: string, width: number): string {
@@ -1267,13 +1311,28 @@ class Formatter {
    * AND/OR. Continuation lines start with `contIndent`. Multi-line items
    * always start a fresh line, and packing resumes after their last line.
    */
-  private packItems(head: string, items: string[], contIndent: string, mode: 'always' | 'never' | 'wrap'): string[] {
+  private packItems(
+    head: string,
+    items: string[],
+    contIndent: string,
+    mode: 'always' | 'never' | 'wrap',
+    itemComments?: string[][],
+  ): string[] {
     const max = this.config.whitespace.wrapLinesLongerThan;
     const lines: string[] = [];
     let cur = head;
     let placed = false;
+    // Comments for the current line, appended once the line is complete.
+    // Wrapping is decided on content alone.
+    let curComments: string[] = [];
+    const flush = () => {
+      lines.push(curComments.length ? cur + ' ' + curComments.join(' ') : cur);
+      curComments = [];
+    };
+    let idx = -1;
     const join = (line: string, item: string) => /\S/.test(line) ? line + ' ' + item : line + item;
     for (const item of items) {
+      idx++;
       const multi = item.includes('\n');
       const firstPart = multi ? item.slice(0, item.indexOf('\n')) : item;
       const mustBreak = placed && (
@@ -1282,26 +1341,30 @@ class Formatter {
         (mode === 'wrap' && join(cur, firstPart).length > max)
       );
       if (mustBreak) {
-        lines.push(cur);
+        flush();
         cur = contIndent;
       }
       const combined = join(cur, item);
       if (multi) {
         const parts = combined.split('\n');
-        lines.push(...parts.slice(0, -1));
+        // Comments gathered so far belong to the first part's line.
+        cur = parts[0];
+        flush();
+        lines.push(...parts.slice(1, -1));
         cur = parts[parts.length - 1];
       } else {
         cur = combined;
       }
       placed = true;
+      curComments.push(...(itemComments?.[idx] ?? []));
       // A multi-line item ends its own line so the next item starts fresh.
       if (multi && mode !== 'never') {
-        lines.push(cur);
+        flush();
         cur = contIndent;
         placed = false;
       }
     }
-    if (/\S/.test(cur) || lines.length === 0) lines.push(cur);
+    if (/\S/.test(cur) || lines.length === 0) flush();
     return lines;
   }
 
@@ -1782,9 +1845,74 @@ class Formatter {
     // and wrap it in parens to preserve grouping
     if ((node as any)._parenthesized) {
       const inner = this.formatConditionInner(node, indentLevel, startCol === undefined ? undefined : startCol + 1);
-      return '(' + inner + ')';
+      return this.appendBeforeLineComment('(' + inner, ')');
     }
     return this.formatConditionInner(node, indentLevel, startCol);
+  }
+
+  /**
+   * Take the not-yet-emitted trailing comments of a condition's last token
+   * and mark them emitted, so the condition formats without them and the
+   * caller can place them at the end of the line. Literals never print their
+   * own trailing comments, so without this they would be lost.
+   */
+  private takeTrailingComments(node: SqlNode): string[] {
+    const last = this.getLastToken(node);
+    if (!last) return [];
+    const out: string[] = [];
+    for (const c of [last.trailingComment, ...(last.trailingComments ?? [])]) {
+      if (c && !this.emittedComments.has(c)) {
+        this.emittedComments.add(c);
+        out.push(c.value);
+      }
+    }
+    return out;
+  }
+
+  /** Format a leaf condition with its trailing comments appended. */
+  private formatConditionLeaf(node: SqlNode, indentLevel: number): string {
+    const comments = this.takeTrailingComments(node);
+    const prevIndent = this.indent;
+    this.indent = indentLevel;
+    const result = this.formatNode(node);
+    this.indent = prevIndent;
+    return comments.length ? result + ' ' + comments.join(' ') : result;
+  }
+
+  /** Flatten an AND/OR chain into leaves without emitting any comments. */
+  private flattenConditionChain(
+    node: SqlNode,
+    out: { node: SqlNode; op?: Token; parenthesized: boolean }[] = [],
+    op?: Token,
+  ): { node: SqlNode; op?: Token; parenthesized: boolean }[] {
+    const parenthesized = !!(node as any)._parenthesized;
+    if (node.type === 'expression' && !parenthesized) {
+      const expr = node as ExpressionNode;
+      const opUpper = expr.operator.value.toUpperCase();
+      if (opUpper === 'AND' || opUpper === 'OR') {
+        this.flattenConditionChain(expr.left, out, op);
+        this.flattenConditionChain(expr.right, out, expr.operator);
+        return out;
+      }
+    }
+    out.push({ node, op, parenthesized });
+    return out;
+  }
+
+  /** Whether a node has comments other than trailing comments on its last token. */
+  private hasInnerComments(node: SqlNode): boolean {
+    const last = this.getLastToken(node);
+    if (!last) return this.nodeHasComments(node);
+    const tc = last.trailingComment;
+    const tcs = last.trailingComments;
+    last.trailingComment = undefined;
+    last.trailingComments = undefined;
+    try {
+      return this.nodeHasComments(node);
+    } finally {
+      last.trailingComment = tc;
+      last.trailingComments = tcs;
+    }
   }
 
   /** Whether an AND/OR chain should be packed onto lines rather than split per condition. */
@@ -1792,7 +1920,13 @@ class Formatter {
     if (this.packMode(this.config.operators.andOr.placeOnNewLine) === 'always') return false;
     if (node.type !== 'expression') return false;
     const opUpper = (node as ExpressionNode).operator.value.toUpperCase();
-    return (opUpper === 'AND' || opUpper === 'OR') && !this.nodeHasComments(node);
+    if (opUpper !== 'AND' && opUpper !== 'OR') return false;
+    // Comments at the end of a condition, or around an AND/OR, can be moved
+    // to the end of the packed line. Comments anywhere else can't be, so
+    // those chains keep one condition per line.
+    if ((node as any)._parenthesized) return !this.nodeHasComments(node);
+    return this.flattenConditionChain(node).every(leaf =>
+      !this.hasInnerComments(leaf.node) && !leaf.op?.trailingComments?.length);
   }
 
   /**
@@ -1800,18 +1934,38 @@ class Formatter {
    * each continuation line starting with its AND/OR keyword.
    */
   private formatConditionPacked(node: SqlNode, indentLevel: number, startCol: number): string {
-    const chain: { node: SqlNode; op: string; opComments: string; parenthesized: boolean }[] = [];
-    this.collectConditionChain(node, chain, indentLevel);
+    const chain = this.flattenConditionChain(node);
+    const items: string[] = [];
+    // Comments are wrapped separately from the content: each one goes at the
+    // end of the line its condition lands on.
+    const comments: string[][] = chain.map(() => []);
+    const take = (c: Token | undefined, into: string[]) => {
+      if (c && !this.emittedComments.has(c)) {
+        this.emittedComments.add(c);
+        into.push(c.value);
+      }
+    };
     const prevIndent = this.indent;
     this.indent = indentLevel;
-    const items = chain.map(item => {
+    chain.forEach((item, i) => {
+      if (item.op) {
+        // A comment on its own line before AND/OR ends the previous condition's line.
+        for (const c of item.op.leadingComments ?? []) take(c, comments[Math.max(0, i - 1)]);
+        take(item.op.trailingComment, comments[i]);
+      }
+      // Single-line block comments stay right after their condition; line
+      // comments must end a line, so they move to the end of the packed line.
+      const trailing = this.takeTrailingComments(item.node);
+      const inline = trailing.filter(c => c.startsWith('/*') && !c.includes('\n'));
+      comments[i].push(...trailing.filter(c => !inline.includes(c)));
       let formatted = this.formatNode(item.node);
       if (item.parenthesized) formatted = '(' + formatted + ')';
-      return item.op ? this.kw(item.op) + ' ' + formatted : formatted;
+      if (inline.length) formatted += ' ' + inline.join(' ');
+      items.push(item.op ? this.kw(item.op.value.toUpperCase()) + ' ' + formatted : formatted);
     });
     this.indent = prevIndent;
     const mode = this.packMode(this.config.operators.andOr.placeOnNewLine);
-    const lines = this.packItems(' '.repeat(startCol), items, this.indentStr(indentLevel), mode);
+    const lines = this.packItems(' '.repeat(startCol), items, this.indentStr(indentLevel), mode, comments);
     lines[0] = lines[0].slice(startCol);
     return lines.join('\n');
   }
@@ -1837,11 +1991,7 @@ class Formatter {
         return left + '\n' + (opComments ? opComments : '') + indent + this.kw(opUpper) + ' ' + right;
       }
     }
-    const prevIndent = this.indent;
-    this.indent = indentLevel;
-    const result = this.formatNode(node);
-    this.indent = prevIndent;
-    return result;
+    return this.formatConditionLeaf(node, indentLevel);
   }
 
   /**
@@ -1863,6 +2013,7 @@ class Formatter {
       if (innerNode.type === 'expression') {
         const expr = innerNode as ExpressionNode;
         if (COMPARISON_OPS.includes(expr.operator.value)) {
+          const trailing = this.takeTrailingComments(innerNode);
           // Format operands at the condition's indent level so nested
           // constructs that wrap (e.g. a long function call) indent correctly.
           const prevIndent = this.indent;
@@ -1873,6 +2024,7 @@ class Formatter {
           const op = this.tokenValueWithComments(expr.operator);
           let leftStr = left;
           let rightStr = op + ' ' + right;
+          if (trailing.length) rightStr += ' ' + trailing.join(' ');
           if (parenthesized) {
             leftStr = '(' + leftStr;
             rightStr = rightStr + ')';
@@ -1882,11 +2034,15 @@ class Formatter {
         }
       }
       // Non-comparison leaf — format normally
-      const prevIndent = this.indent;
-      this.indent = indentLevel;
-      let formatted = this.formatNode(innerNode);
-      this.indent = prevIndent;
-      if (parenthesized) formatted = '(' + formatted + ')';
+      let formatted: string;
+      if (parenthesized) {
+        const prevIndent = this.indent;
+        this.indent = indentLevel;
+        formatted = this.appendBeforeLineComment('(' + this.formatNode(innerNode), ')');
+        this.indent = prevIndent;
+      } else {
+        formatted = this.formatConditionLeaf(innerNode, indentLevel);
+      }
       formattedItems.push({ left: formatted, op: '', right: '', isComparison: false, logicalOp: item.op, opComments: item.opComments });
     }
 

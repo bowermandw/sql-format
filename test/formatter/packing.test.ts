@@ -119,9 +119,9 @@ describe('packed conditions', () => {
     expect(out).toContain('HAVING COUNT(*) > 1 AND SUM(b) > 500 AND MAX(c) > 10\n    AND MIN(d) < 20');
   });
 
-  it('keeps conditions with comments on separate lines', () => {
+  it('moves a comment on its own line before AND to the end of the packed line', () => {
     const out = formatSQL('SELECT a FROM t WHERE x = 1\n-- first\nAND y = 2', PACKED);
-    expect(out).toContain('WHERE x = 1\n    -- first\n    AND y = 2');
+    expect(out).toContain('WHERE x = 1 AND y = 2 -- first');
   });
 });
 
@@ -146,5 +146,77 @@ describe('packed GROUP BY / ORDER BY / SET', () => {
       '    modified = GETDATE(), active = 1\n' +
       'WHERE id = 5'
     );
+  });
+});
+
+describe('comments in conditions', () => {
+  it('keeps a line comment after a literal (default layout)', () => {
+    const out = formatSQL('SELECT a FROM t WHERE x = 1 -- first\n AND y = 2', { dml: { collapseShortStatements: false } });
+    expect(out).toContain('    x = 1 -- first\n    AND y = 2');
+  });
+
+  it('keeps a line comment after a literal with aligned comparisons', () => {
+    const out = formatSQL('SELECT a FROM t WHERE x = 1 -- first\n AND yy = 2', {
+      dml: { collapseShortStatements: false },
+      operators: { comparison: { align: true } },
+    });
+    expect(out).toContain('    x      = 1 -- first\n    AND yy = 2');
+  });
+
+  it('places the semicolon before a trailing line comment', () => {
+    const out = formatSQL('SELECT a FROM t WHERE x = y -- c1\n AND z = w -- c2\n;', { dml: { collapseShortStatements: false } });
+    expect(out).toContain('    AND z = w; -- c2');
+  });
+
+  it('places an inserted semicolon before a trailing line comment', () => {
+    const out = formatSQL('SELECT a FROM t WHERE x = 1 -- c', {
+      dml: { collapseShortStatements: false },
+      whitespace: { insertSemicolons: 'insert' },
+    });
+    expect(out).toContain('    x = 1; -- c');
+  });
+
+  it('places a closing parenthesis before a trailing line comment', () => {
+    const out = formatSQL('SELECT a FROM t WHERE (x = y -- c5\n OR z = w -- c6\n) AND q = r', { dml: { collapseShortStatements: false } });
+    expect(out).toContain('    OR z = w) -- c6\n    AND q = r');
+  });
+
+  it('does not mistake -- inside a string for a comment', () => {
+    const out = formatSQL("SELECT a FROM t WHERE x = 'a--b'", {
+      dml: { collapseShortStatements: false },
+      whitespace: { insertSemicolons: 'insert' },
+    });
+    expect(out).toContain("    x = 'a--b';");
+  });
+
+  it('wraps packed conditions by content, then appends their comments', () => {
+    const out = formatSQL(
+      'SELECT a FROM t WHERE alpha = 1 -- first\n AND beta = 2 AND gamma = 3 AND delta = 4 -- fourth\n AND epsilon = 5 AND zeta = 6',
+      PACKED,
+    ).trimEnd();
+    expect(out).toBe(
+      'SELECT a\n' +
+      'FROM t\n' +
+      'WHERE alpha = 1 AND beta = 2 AND gamma = 3 AND delta = 4 -- first -- fourth\n' +
+      '    AND epsilon = 5 AND zeta = 6'
+    );
+  });
+
+  it('keeps single-line block comments inline in packed conditions', () => {
+    const out = formatSQL('SELECT a FROM t WHERE x = 1 /* one */ AND y = 2', PACKED);
+    expect(out).toContain('WHERE x = 1 /* one */ AND y = 2');
+  });
+
+  it('appends comments to a fully collapsed condition list', () => {
+    const out = formatSQL('SELECT a FROM t WHERE x = 1 -- first\n AND y = 2;', {
+      ...PACKED,
+      operators: { andOr: { placeOnNewLine: 'never' } },
+    });
+    expect(out).toContain('WHERE x = 1 AND y = 2; -- first');
+  });
+
+  it('moves comments in packed ON conditions to the end of the line', () => {
+    const out = formatSQL('SELECT a FROM t1 INNER JOIN t2 ON t1.a = t2.a -- join\n AND t1.b = 5 WHERE x = 1', PACKED);
+    expect(out).toContain('    INNER JOIN t2\n        ON t1.a = t2.a AND t1.b = 5 -- join\nWHERE x = 1');
   });
 });
