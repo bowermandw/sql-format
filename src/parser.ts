@@ -1256,12 +1256,15 @@ class Parser {
           }
         }
         let tvfCloseComments: Token[] | undefined;
+        let tvfCloseParen: Token | undefined;
         if (this.isType(TokenType.RightParen)) {
           const rp = this.advance();
           if (rp.leadingComments?.length) tvfCloseComments = rp.leadingComments;
+          if (rp.trailingComment || rp.trailingComments?.length) tvfCloseParen = rp;
         }
         const tvfNode: FunctionCallNode = { type: 'functionCall', name, args };
         if (tvfCloseComments) tvfNode.closeComments = tvfCloseComments;
+        if (tvfCloseParen) tvfNode.closeParen = tvfCloseParen;
         node = tvfNode;
       } else {
         node = name;
@@ -2299,12 +2302,15 @@ class Parser {
           }
         }
         let closeComments: Token[] | undefined;
+        let closeParen: Token | undefined;
         if (this.isType(TokenType.RightParen)) {
           const rp = this.advance();
           if (rp.leadingComments?.length) closeComments = rp.leadingComments;
+          if (rp.trailingComment || rp.trailingComments?.length) closeParen = rp;
         }
         const fnNode: FunctionCallNode = { type: 'functionCall', name, args };
         if (closeComments) fnNode.closeComments = closeComments;
+        if (closeParen) fnNode.closeParen = closeParen;
         // WITHIN GROUP (ORDER BY ...) clause: STRING_AGG(...) WITHIN GROUP (ORDER BY col)
         if (this.isWord('WITHIN') && this.isWordAt(1, 'GROUP')) {
           const withinToken = this.advance(); // WITHIN

@@ -352,6 +352,8 @@ export interface FunctionCallNode {
   withinGroup?: { tokens: Token[]; orderBy: OrderByNode };
   overClause?: SqlNode;
   closeComments?: Token[];
+  /** The closing parenthesis, kept only when it carries a trailing comment. */
+  closeParen?: Token;
   alias?: { asToken?: Token; name: Token };
 }
 

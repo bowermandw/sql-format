@@ -6,7 +6,7 @@ T-SQL formatter driven by RedGate-compatible JSON style configs.
 
 ```bash
 npm run build        # tsc → dist/
-npm run test         # vitest run (708 tests)
+npm run test         # vitest run (754 tests)
 npm run test:watch   # vitest watch mode
 ```
 
@@ -85,6 +85,7 @@ Three-stage pipeline: `SQL Text → Tokenizer → Token[] → Parser → AST (Ba
   - `casing.test.ts`, `identifiers.test.ts`, `datatypes.test.ts`
   - `whitespace.test.ts`, `lists.test.ts`, `dml.test.ts`, `ddl.test.ts`
   - `control-flow.test.ts`, `variables.test.ts`, `case-expressions.test.ts`, `operators.test.ts`
+  - `packing.test.ts` — fill-to-width list and AND/OR condition packing, comments in conditions, list clauses and function arguments
 
 ## Key Public Functions
 
@@ -136,7 +137,7 @@ Key settings for line wrapping:
 
 ## Implementation Status
 
-Config options: 53 implemented / 109 total. Legend: [x] = implemented + tested, [~] = implemented but not fully functional, [ ] = not yet implemented.
+Config options: 60 implemented / 109 total. Legend: [x] = implemented + tested, [~] = implemented but not fully functional, [ ] = not yet implemented.
 
 ### whitespace (8 implemented / 10 total)
 - [x] `tabBehavior` — onlySpaces / onlyTabs / tabsWherePossible
@@ -153,10 +154,10 @@ Config options: 53 implemented / 109 total. Legend: [x] = implemented + tested, 
 - [ ] `newLines.preserveExistingEmptyLinesAfterBatchSeparator`
 - [ ] `newLines.preserveExistingEmptyLinesWithinStatements`
 
-### lists (4 implemented / 10 total)
+### lists (6 implemented / 10 total)
 - [x] `placeFirstItemOnNewLine` — always / never / onlyIfSubsequentItems
-- [ ] `placeSubsequentItemsOnNewLines`
-- [ ] `alignSubsequentItemsWithFirstItem`
+- [x] `placeSubsequentItemsOnNewLines` — always / never / ifLongerThanWrapColumn (fills lines to the wrap column); SELECT columns, GROUP BY, ORDER BY, UPDATE SET
+- [x] `alignSubsequentItemsWithFirstItem` — packed lists only
 - [ ] `alignItemsAcrossClauses`
 - [ ] `indentListItems`
 - [ ] `alignItemsToTabStops`
@@ -190,7 +191,7 @@ Config options: 53 implemented / 109 total. Legend: [x] = implemented + tested, 
 ### dataTypes (1 implemented / 1 total)
 - [x] `encloseDataTypes` — asis / withBrackets / withoutBrackets
 
-### dml (4 implemented / 12 total)
+### dml (7 implemented / 12 total)
 - [ ] `clauseAlignment`
 - [ ] `clauseIndentation`
 - [ ] `placeDistinctAndTopClausesOnNewLine`
@@ -199,9 +200,9 @@ Config options: 53 implemented / 109 total. Legend: [x] = implemented + tested, 
 - [x] `collapseStatementsShorterThan`
 - [x] `collapseShortSubqueries`
 - [x] `collapseSubqueriesShorterThan`
-- [ ] `listItems.placeFromTableOnNewLine`
-- [ ] `listItems.placeWhereConditionOnNewLine`
-- [ ] `listItems.placeGroupByAndOrderByOnNewLine`
+- [x] `listItems.placeFromTableOnNewLine` — never / ifLongerThanWrapColumn keep the table on the FROM line
+- [x] `listItems.placeWhereConditionOnNewLine` — also applies to HAVING
+- [x] `listItems.placeGroupByAndOrderByOnNewLine`
 - [ ] `listItems.placeInsertTableOnNewLine`
 
 ### ddl (4 implemented / 10 total)
@@ -238,13 +239,13 @@ Config options: 53 implemented / 109 total. Legend: [x] = implemented + tested, 
 - [ ] `placeAssignedValueOnNewLineIfLongerThanMaxLineLength`
 - [ ] `placeEqualsSignOnNewLine`
 
-### joinStatements (0 implemented / 9 total)
+### joinStatements (1 implemented / 9 total)
 - [ ] `join.placeOnNewLine`
 - [ ] `join.keywordAlignment`
 - [ ] `join.insertEmptyLineBetweenJoinClauses`
 - [ ] `join.placeJoinTableOnNewLine`
 - [ ] `join.indentJoinTable`
-- [ ] `on.placeOnNewLine`
+- [x] `on.placeOnNewLine` — false keeps ON on the join line when it fits
 - [ ] `on.keywordAlignment`
 - [ ] `on.placeConditionOnNewLine`
 - [ ] `on.conditionAlignment`
@@ -270,11 +271,11 @@ Config options: 53 implemented / 109 total. Legend: [x] = implemented + tested, 
 - [x] `collapseShortCaseExpressions`
 - [x] `collapseCaseExpressionsShorterThan`
 
-### operators (7 implemented / 13 total)
+### operators (8 implemented / 13 total)
 - [x] `comparison.align`
 - [~] `comparison.addSpacesAroundComparisonOperators` — true works; false falls through to default (still adds spaces)
 - [~] `comparison.addSpacesAroundArithmeticOperators` — true works; false falls through to default (still adds spaces)
-- [ ] `andOr.placeOnNewLine`
+- [x] `andOr.placeOnNewLine` — always / never / ifLongerThanWrapColumn (packs conditions; overrides comparison.align)
 - [ ] `andOr.alignment`
 - [ ] `andOr.placeBeforeCondition`
 - [ ] `between.placeOnNewLine`
