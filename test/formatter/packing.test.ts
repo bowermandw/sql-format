@@ -283,3 +283,60 @@ describe('comments on SELECT columns', () => {
     expect(out).toContain('SELECT a -- ca\n   ,b -- cb\n   ,c\n');
   });
 });
+
+describe('comments in GROUP BY, ORDER BY and SET', () => {
+  const EXPANDED = { dml: { collapseShortStatements: false } };
+  const GROUP_ORDER =
+    'SELECT a FROM t GROUP BY a -- ga\n, b, -- gb\n-- old_col,\nc, COUNT(x) -- gfn\n, 1 -- glit\n' +
+    'ORDER BY a DESC -- oa\n, b, -- ob\n-- old_order,\nc -- oc\n;';
+  const SET =
+    'UPDATE t SET a = 1 -- sa\n, b = c, -- sb\n-- old = 2,\nd = GETDATE() -- sd\n, e = f -- se\nWHERE id = 1;';
+
+  it('keeps every comment one per line, after the comma', () => {
+    const out = formatSQL(GROUP_ORDER, EXPANDED);
+    expect(out).toContain(
+      'GROUP BY\n    a, -- ga\n    b, -- gb\n    -- old_col,\n    c,\n    COUNT(x), -- gfn\n    1 -- glit\n'
+    );
+    expect(out).toContain('ORDER BY\n    a DESC, -- oa\n    b, -- ob\n    -- old_order,\n    c; -- oc');
+  });
+
+  it('keeps every SET comment one per line, after the comma', () => {
+    const out = formatSQL(SET, EXPANDED);
+    expect(out).toContain(
+      'SET\n    a = 1, -- sa\n    b = c, -- sb\n    -- old = 2,\n    d = GETDATE(), -- sd\n    e = f -- se\nWHERE'
+    );
+  });
+
+  it('packs GROUP BY and ORDER BY by content and appends comments in source order', () => {
+    const out = formatSQL(GROUP_ORDER, PACKED);
+    expect(out).toContain('GROUP BY a, b, c, COUNT(x), 1 -- ga -- gb -- old_col, -- gfn -- glit\n');
+    expect(out).toContain('ORDER BY a DESC, b, c; -- oa -- ob -- old_order, -- oc');
+  });
+
+  it('packs SET by content and appends comments in source order', () => {
+    const out = formatSQL(SET, PACKED);
+    expect(out).toContain('SET a = 1, b = c, d = GETDATE(), e = f -- sa -- sb -- old = 2, -- sd -- se\nWHERE id = 1;');
+  });
+
+  it('wraps packed GROUP BY by content, ignoring comment length', () => {
+    const out = formatSQL(
+      'SELECT a FROM t GROUP BY first_col, -- first\n second_col, third_col, fourth_col, fifth_col, sixth_col',
+      PACKED,
+    ).trimEnd();
+    expect(out).toContain('GROUP BY first_col, second_col, third_col, fourth_col, -- first\n    fifth_col, sixth_col');
+  });
+
+  it('keeps single-line block comments inline', () => {
+    expect(formatSQL('SELECT a FROM t ORDER BY a /* one */, b', PACKED)).toContain('ORDER BY a /* one */, b');
+  });
+
+  it('ends the keyword line after a comment on the keyword', () => {
+    expect(formatSQL('SELECT a FROM t GROUP BY -- note\n a, b', PACKED)).toContain('GROUP BY -- note\n    a, b');
+    expect(formatSQL('UPDATE t SET -- note\n a = 1, b = 2 WHERE id = 1', PACKED)).toContain('SET -- note\n    a = 1, b = 2\n');
+  });
+
+  it('falls back to one item per line for a comment inside an item, keeping the comma safe', () => {
+    const out = formatSQL('SELECT a FROM t ORDER BY a, COALESCE(b, c /* in */ + 1) -- co\n, d', PACKED);
+    expect(out).toContain('    COALESCE(b, c /* in */ + 1), -- co\n    d');
+  });
+});

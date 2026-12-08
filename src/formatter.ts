@@ -1935,9 +1935,17 @@ class Formatter {
    * other comment would have to stay where it is.
    */
   private hasInnerComments(node: SqlNode, edges = false): boolean {
-    const last = this.getLastToken(node);
-    const first = edges ? this.getFirstToken(node) : undefined;
-    if (!last) return this.nodeHasComments(node);
+    return this.hasCommentsExcept([node], edges ? this.getFirstToken(node) : undefined, this.getLastToken(node));
+  }
+
+  /**
+   * Whether any of `nodes` has comments other than the leading and
+   * after-comma comments on `first` and the trailing comments on `last`.
+   * Without a `last` token, trailing comments can't be found, so any
+   * comment counts.
+   */
+  private hasCommentsExcept(nodes: SqlNode[], first: Token | undefined, last: Token | undefined): boolean {
+    if (!last) return nodes.some(n => this.nodeHasComments(n));
     const tc = last.trailingComment;
     const tcs = last.trailingComments;
     const lc = first?.leadingComments;
@@ -1949,7 +1957,7 @@ class Formatter {
       first._commaComment = undefined;
     }
     try {
-      return this.nodeHasComments(node);
+      return nodes.some(n => this.nodeHasComments(n));
     } finally {
       last.trailingComment = tc;
       last.trailingComments = tcs;
@@ -1979,8 +1987,10 @@ class Formatter {
     items.forEach((item, i) => {
       const first = this.getFirstToken(item);
       const prev = endOfLine[Math.max(0, i - 1)];
-      for (const c of first?.leadingComments ?? []) take(c, prev);
+      // Source order: the comment after the comma comes before any comment
+      // on its own line ahead of this item.
       take(first?._commaComment, prev);
+      for (const c of first?.leadingComments ?? []) take(c, prev);
       for (const c of this.takeTrailingComments(item)) {
         (c.startsWith('/*') && !c.includes('\n') ? inline[i] : endOfLine[i]).push(c);
       }
@@ -2192,56 +2202,115 @@ class Formatter {
   }
 
   /**
-   * Lay out a keyword-led list clause (GROUP BY, ORDER BY, SET) honouring
-   * the inline-first-item setting and the list packing mode. Returns null
-   * when the legacy one-item-per-line layout should be used instead.
+   * Lay out a keyword-led list clause (GROUP BY, ORDER BY, UPDATE SET).
+   *
+   * Comments around each item are handled the same way in every layout:
+   * a comment after an item, or after the comma that follows it, goes at the
+   * end of that item's line (after the comma, so it is never commented out),
+   * and single-line block comments stay inline. With one item per line, a
+   * comment on its own line before an item keeps its own line; in packed
+   * layouts it moves to the end of the previous item's line. If an item has
+   * a comment anywhere else, the clause falls back to one item per line.
+   *
+   * `inlineFirst` puts the first item on the keyword's line; `textIndent`
+   * is the indent level items are formatted at (for multi-line items).
    */
-  private formatPackedClause(keyword: string, items: string[], bi: number, inlineFirst: boolean): string[] | null {
-    const mode = this.packMode(this.config.lists.placeSubsequentItemsOnNewLines);
-    if (!inlineFirst && mode === 'always') return null;
+  private formatListClause(
+    keyword: string,
+    keywordToken: Token | undefined,
+    entries: { nodes: SqlNode[]; first?: Token; last?: Token; text: () => string }[],
+    bi: number,
+    inlineFirst: boolean,
+    textIndent: number = bi + 1,
+  ): string[] {
     const indent = this.indentStr(bi);
     const clauseIndent = this.indentStr(bi + 1);
-    const withCommas = items.map((it, i) => i < items.length - 1 ? it + ',' : it);
-    if (inlineFirst) {
-      const head = indent + keyword;
-      const contIndent = this.config.lists.alignSubsequentItemsWithFirstItem
-        ? ' '.repeat(head.length + 1)
-        : clauseIndent;
-      return this.packItems(head, withCommas, contIndent, mode);
+    const movable = entries.every(e => !this.hasCommentsExcept(e.nodes, e.first, e.last));
+    const mode = movable ? this.packMode(this.config.lists.placeSubsequentItemsOnNewLines) : 'always';
+
+    // A comment after the keyword ends the keyword's line.
+    let head = indent + keyword;
+    const kwComment = keywordToken?.trailingComment;
+    if (kwComment && !this.emittedComments.has(kwComment)) {
+      this.emittedComments.add(kwComment);
+      head += ' ' + kwComment.value;
+      inlineFirst = false;
     }
-    return [indent + keyword, ...this.packItems(clauseIndent, withCommas, clauseIndent, mode)];
+
+    const take = (c: Token | undefined, into: string[]) => {
+      if (c && !this.emittedComments.has(c)) {
+        this.emittedComments.add(c);
+        into.push(c.value);
+      }
+    };
+    const n = entries.length;
+    const ownLine: string[] = entries.map(() => '');
+    const endOfLine: string[][] = entries.map(() => []);
+    const texts: string[] = [];
+    const savedIndent = this.indent;
+    this.indent = textIndent;
+    entries.forEach((e, i) => {
+      // The comment after the preceding comma comes first in source order.
+      if (e.first && i > 0) take(e.first._commaComment, endOfLine[i - 1]);
+      if (mode === 'always') {
+        // formatLeadingComments indents with this.indent: use the clause indent.
+        this.indent = bi + 1;
+        ownLine[i] = this.formatLeadingComments(e.nodes[0]).replace(/\n$/, '');
+        this.indent = textIndent;
+      } else if (e.first) {
+        for (const c of e.first.leadingComments ?? []) take(c, endOfLine[Math.max(0, i - 1)]);
+      }
+      const inline: string[] = [];
+      if (e.last) {
+        for (const c of [e.last.trailingComment, ...(e.last.trailingComments ?? [])]) {
+          if (c && !this.emittedComments.has(c)) {
+            this.emittedComments.add(c);
+            (c.value.startsWith('/*') && !c.value.includes('\n') ? inline : endOfLine[i]).push(c.value);
+          }
+        }
+      }
+      const text = e.text();
+      texts.push((inline.length ? text + ' ' + inline.join(' ') : text) + (i < n - 1 ? ',' : ''));
+    });
+    this.indent = savedIndent;
+
+    if (inlineFirst && ownLine[0]) inlineFirst = false;
+    const contIndent = inlineFirst && this.config.lists.alignSubsequentItemsWithFirstItem
+      ? ' '.repeat(head.length + 1)
+      : clauseIndent;
+
+    if (mode !== 'always') {
+      if (inlineFirst) return this.packItems(head, texts, contIndent, mode, endOfLine);
+      return [head, ...this.packItems(clauseIndent, texts, clauseIndent, mode, endOfLine)];
+    }
+
+    const lines: string[] = [];
+    if (!inlineFirst) lines.push(head);
+    texts.forEach((t, i) => {
+      if (ownLine[i]) lines.push(ownLine[i]);
+      const body = endOfLine[i].length ? t + ' ' + endOfLine[i].join(' ') : t;
+      if (i === 0 && inlineFirst) lines.push(head + ' ' + body);
+      else lines.push((i === 0 ? clauseIndent : contIndent) + body);
+    });
+    return lines;
   }
 
   // --- GROUP BY ---
 
   formatGroupBy(node: GroupByNode, baseIndent?: number): string {
     const bi = baseIndent ?? this.indent;
-    const indent = this.indentStr(bi);
-    const clauseIndent = this.indentStr(bi + 1);
-    const lines: string[] = [indent + this.kw('GROUP') + ' ' + this.kw('BY')];
-    const savedIndent = this.indent;
-    this.indent = bi + 1;
-    if (!node.items.some(it => this.nodeHasComments(it))) {
-      const packed = this.formatPackedClause(
-        this.kw('GROUP') + ' ' + this.kw('BY'),
-        node.items.map(it => this.formatNode(it)),
-        bi,
-        this.inlineClause(this.config.dml.listItems.placeGroupByAndOrderByOnNewLine),
-      );
-      if (packed) {
-        this.indent = savedIndent;
-        return packed.join('\n');
-      }
-    }
-    for (let i = 0; i < node.items.length; i++) {
-      const comments = this.formatLeadingComments(node.items[i]);
-      if (comments) lines.push(comments.replace(/\n$/, ''));
-      const commaComment = i < node.items.length - 1 ? this.getCommaComment(node.items[i + 1]) : '';
-      const comma = i < node.items.length - 1 ? ',' + commaComment : '';
-      lines.push(clauseIndent + this.formatNode(node.items[i]) + comma);
-    }
-    this.indent = savedIndent;
-    return lines.join('\n');
+    return this.formatListClause(
+      this.kw('GROUP') + ' ' + this.kw('BY'),
+      node.tokens[node.tokens.length - 1],
+      node.items.map(it => ({
+        nodes: [it],
+        first: this.getFirstToken(it),
+        last: this.getLastToken(it),
+        text: () => this.formatNode(it),
+      })),
+      bi,
+      this.inlineClause(this.config.dml.listItems.placeGroupByAndOrderByOnNewLine),
+    ).join('\n');
   }
 
   // --- ORDER BY ---
@@ -2264,29 +2333,20 @@ class Formatter {
     }
     const bi = baseIndent ?? this.indent;
     const indent = this.indentStr(bi);
-    const clauseIndent = this.indentStr(bi + 1);
-    let lines: string[] = [indent + this.kw('ORDER') + ' ' + this.kw('BY')];
-    const savedIndent = this.indent;
-    this.indent = bi + 1;
-    const packed = node.items.some(it => this.nodeHasComments(it.expr) || this.tokenHasComments(it.direction))
-      ? null
-      : this.formatPackedClause(
-          this.kw('ORDER') + ' ' + this.kw('BY'),
-          node.items.map(it => this.formatNode(it.expr) + (it.direction ? ' ' + this.kw(it.direction.value) : '')),
-          bi,
-          this.inlineClause(this.config.dml.listItems.placeGroupByAndOrderByOnNewLine),
-        );
-    if (packed) lines = packed;
-    for (let i = 0; i < node.items.length && !packed; i++) {
-      const comments = this.formatLeadingComments(node.items[i].expr);
-      if (comments) lines.push(comments.replace(/\n$/, ''));
-      let item = this.formatNode(node.items[i].expr);
-      if (node.items[i].direction) item += ' ' + this.kw(node.items[i].direction!.value);
-      const commaComment = i < node.items.length - 1 ? this.getCommaComment(node.items[i + 1].expr) : '';
-      const comma = i < node.items.length - 1 ? ',' + commaComment : '';
-      lines.push(clauseIndent + item + comma);
-    }
-    this.indent = savedIndent;
+    const lines = this.formatListClause(
+      this.kw('ORDER') + ' ' + this.kw('BY'),
+      node.tokens[node.tokens.length - 1],
+      node.items.map(it => ({
+        nodes: [it.expr],
+        first: this.getFirstToken(it.expr),
+        // A comment before ASC/DESC can't move; only one after the item can.
+        last: it.direction && !it.direction.leadingComments?.length ? it.direction
+          : it.direction ? undefined : this.getLastToken(it.expr),
+        text: () => this.formatNode(it.expr) + (it.direction ? ' ' + this.kw(it.direction.value) : ''),
+      })),
+      bi,
+      this.inlineClause(this.config.dml.listItems.placeGroupByAndOrderByOnNewLine),
+    );
     if (node.offset) {
       const offsetComments = this.formatLeadingComments(node.offset.value);
       if (offsetComments) lines.push(offsetComments.replace(/\n$/, ''));
@@ -2480,23 +2540,20 @@ class Formatter {
     const lines: string[] = [];
 
     lines.push(indent + this.kw('UPDATE') + ' ' + this.formatNode(node.target));
-    const assignments = node.assignments.map(a => this.formatNode(a.column) + ' = ' + this.formatNode(a.value));
-    const packedSet = this.formatPackedClause(
+    lines.push(...this.formatListClause(
       this.kw('SET'),
-      assignments,
+      node.setToken,
+      node.assignments.map(a => ({
+        nodes: [a.column, a.value],
+        first: this.getFirstToken(a.column),
+        last: this.getLastToken(a.value),
+        text: () => this.formatNode(a.column) + ' = ' + this.formatNode(a.value),
+      })),
       this.indent,
       this.packMode(this.config.lists.placeSubsequentItemsOnNewLines) !== 'always' &&
         this.config.lists.placeFirstItemOnNewLine !== 'always',
-    );
-    if (packedSet) {
-      lines.push(...packedSet);
-    } else {
-      lines.push(indent + this.kw('SET'));
-      for (let i = 0; i < assignments.length; i++) {
-        const comma = i < assignments.length - 1 ? ',' : '';
-        lines.push(clauseIndent + assignments[i] + comma);
-      }
-    }
+      this.indent,
+    ));
 
     if (node.from) {
       lines.push(indent + this.kw('FROM') + ' ' + this.formatNode(node.from.source));
