@@ -220,3 +220,66 @@ describe('comments in conditions', () => {
     expect(out).toContain('    INNER JOIN t2\n        ON t1.a = t2.a AND t1.b = 5 -- join\nWHERE x = 1');
   });
 });
+
+describe('comments on SELECT columns', () => {
+  const EXPANDED = { dml: { collapseShortStatements: false } };
+
+  it('wraps packed columns by content, then appends their comments', () => {
+    const out = formatSQL(
+      'SELECT col_one, -- first\n col_two, col_three, col_four, col_five -- fifth\n , col_six, col_seven, col_eight FROM t',
+      PACKED,
+    ).trimEnd();
+    expect(out).toBe(
+      'SELECT col_one, col_two, col_three, col_four, col_five, -- first -- fifth\n' +
+      '    col_six, col_seven, col_eight\n' +
+      'FROM t'
+    );
+  });
+
+  it('moves a commented-out column to the end of the previous column line', () => {
+    const out = formatSQL('SELECT a,\n-- b,\nc FROM t', PACKED);
+    expect(out).toContain('SELECT a, c -- b,');
+  });
+
+  it('keeps single-line block comments inline in packed columns', () => {
+    const out = formatSQL('SELECT a /* one */, b FROM t', PACKED);
+    expect(out).toContain('SELECT a /* one */, b');
+  });
+
+  it('places the semicolon before a comment on the last packed line', () => {
+    const out = formatSQL('SELECT a, b -- last\n;', PACKED);
+    expect(out).toContain('SELECT a, b; -- last');
+  });
+
+  it('keeps one column per line when a comment is inside a column expression', () => {
+    const out = formatSQL('SELECT a, b /* inside */ + 1 AS c, d FROM t', PACKED);
+    expect(out).toContain('    b /* inside */ + 1 AS c,');
+  });
+
+  it('starts the columns on the next line after a comment on SELECT', () => {
+    expect(formatSQL('SELECT -- note\n a, b FROM t', PACKED)).toContain('SELECT -- note\n    a, b\nFROM t');
+    expect(formatSQL('SELECT -- note\n a, b FROM t', EXPANDED)).toContain('SELECT -- note\n    a,\n    b\n');
+  });
+
+  it('keeps a comment after a function call', () => {
+    expect(formatSQL('SELECT COUNT(*) -- cnt\n, MAX(z) FROM t', EXPANDED)).toContain('SELECT COUNT(*), -- cnt\n    MAX(z)');
+    expect(formatSQL('SELECT COUNT(*) -- cnt\n, MAX(z) FROM t', PACKED)).toContain('SELECT COUNT(*), MAX(z) -- cnt');
+  });
+
+  it('keeps a comment after a literal column', () => {
+    expect(formatSQL('SELECT 1 -- one\n, b FROM t', EXPANDED)).toContain('SELECT 1, -- one\n    b');
+  });
+
+  it('keeps comments before and after a comma (one per line)', () => {
+    const out = formatSQL('SELECT a -- ca\n, b, -- cb\n c FROM t', EXPANDED);
+    expect(out).toContain('SELECT a, -- ca\n    b, -- cb\n    c\n');
+  });
+
+  it('keeps column comments with leading commas', () => {
+    const out = formatSQL('SELECT a -- ca\n, b, -- cb\n c FROM t', {
+      ...EXPANDED,
+      lists: { commas: { placeCommasBeforeItems: true } },
+    });
+    expect(out).toContain('SELECT a -- ca\n   ,b -- cb\n   ,c\n');
+  });
+});

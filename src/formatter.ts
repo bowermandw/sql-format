@@ -319,7 +319,9 @@ class Formatter {
       case 'expression': return node.escape ? this.getLastToken(node.escape.value) : this.getLastToken(node.right);
       case 'functionCall': {
         if (node.alias) return node.alias.name;
-        return undefined; // closing paren isn't stored as a token
+        // An OVER / WITHIN GROUP clause follows the closing paren.
+        if (node.overClause || node.withinGroup) return undefined;
+        return node.closeParen; // kept only when it carries a trailing comment
       }
       case 'inExpression': return undefined; // closing paren
       case 'between': return this.getLastToken(node.high);
@@ -958,6 +960,14 @@ class Formatter {
     if (node.top) {
       selectLine += ' ' + this.kw('TOP') + ' (' + this.formatNode(node.top.value) + ')';
     }
+    // A comment after SELECT ends the SELECT line, so the first column
+    // must start on the next line.
+    const selectComment = node.selectToken.trailingComment;
+    const selectHasComment = !!selectComment && !this.emittedComments.has(selectComment);
+    if (selectHasComment) {
+      this.emittedComments.add(selectComment!);
+      selectLine += ' ' + selectComment!.value;
+    }
 
     // Column list
     const firstOnNewLine = this.config.lists.placeFirstItemOnNewLine;
@@ -971,9 +981,12 @@ class Formatter {
     // placing one column per line. Comments and leading commas need the
     // one-per-line layout, so they fall back to it.
     const listPackMode = this.packMode(this.config.lists.placeSubsequentItemsOnNewLines);
+    // Comments around a column move to the end of its line; a comment
+    // inside a column's expression can't be moved, so that list falls back.
     const packColumns = listPackMode !== 'always' &&
       !this.config.lists.commas.placeCommasBeforeItems &&
-      !node.columns.some(c => this.nodeHasComments(c) || (c as any)._expression?._parenLeadingComments?.length);
+      !node.columns.some(c => this.hasInnerComments(c, true) || (c as any)._expression?._parenLeadingComments?.length);
+    const packedComments = packColumns ? this.takeListItemComments(node.columns) : undefined;
 
     let aliasAlignWidth: number | undefined;
     if (this.config.lists.alignAliases && !packColumns) {
@@ -1030,9 +1043,14 @@ class Formatter {
 
     this.indent = baseIndent + 1;
     const cols = node.columns.map(c => this.formatSelectItem(c, aliasAlignWidth, true));
+    // Trailing comment on each column's last token. Identifiers print theirs
+    // (stripped below so the alignment system can place it); literals and
+    // function calls don't, so claim those here rather than lose them.
     const trailingCommentTokens: (Token | undefined)[] = node.columns.map(c => {
       const token = this.getLastToken(c);
-      return token?.trailingComment && this.emittedComments.has(token.trailingComment) ? token.trailingComment : undefined;
+      if (!token?.trailingComment) return undefined;
+      this.emittedComments.add(token.trailingComment);
+      return token.trailingComment;
     });
     // Strip trailing comments emitted by *WithComments helpers so alignment system can place them
     const colsClean = cols.map((s, i) => {
@@ -1073,10 +1091,15 @@ class Formatter {
     const semiTrailingComment = columnsAreLastClause
       ? ((node as any)._semicolonTrailingComment as Token | undefined)
       : undefined;
-    const inlineComments: (Token | undefined)[] = node.columns.map((_, i) => {
-      if (i < node.columns.length - 1) return commaCommentTokens[i + 1];
-      return trailingCommentTokens[i] || semiTrailingComment;
+    // A non-last column can carry two: one before its comma (a -- x NEWLINE , b)
+    // and one after it (a, -- x).
+    const inlineComments: Token[][] = node.columns.map((_, i) => {
+      const found = i < node.columns.length - 1
+        ? [trailingCommentTokens[i], commaCommentTokens[i + 1]]
+        : [trailingCommentTokens[i] || semiTrailingComment];
+      return found.filter((t): t is Token => !!t);
     });
+    const commentText = (tokens: Token[]) => tokens.map(t => t.value).join(' ');
 
     // Check if a semicolon will be appended to the last line
     const lastHasSemicolon = semiTrailingComment ? true : (columnsAreLastClause && (node as any)._hasSemicolon) ? true : false;
@@ -1088,7 +1111,7 @@ class Formatter {
     let commentAlignWidth = 0;
     if (this.config.lists.alignComments) {
       for (let i = 0; i < colsClean.length; i++) {
-        if (!inlineComments[i]) continue;
+        if (!inlineComments[i].length) continue;
         const comma = (!leadingCommas && i < colsClean.length - 1) ? ',' : '';
         // For the last item, include semicolon in content width if applicable
         const semi = (i === colsClean.length - 1 && lastHasSemicolon) ? ';' : '';
@@ -1098,16 +1121,16 @@ class Formatter {
     }
 
     // Helper: format a column line with aligned comment
-    const colWithComment = (colStr: string, suffix: string, commentToken: Token | undefined): string => {
+    const colWithComment = (colStr: string, suffix: string, commentTokens: Token[]): string => {
       let line = colStr + suffix;
-      if (commentToken) {
-        this.emittedComments.add(commentToken);
+      if (commentTokens.length) {
+        for (const t of commentTokens) this.emittedComments.add(t);
         if (this.config.lists.alignComments && commentAlignWidth > 0) {
           const contentLen = colStr.length + suffix.length;
           const pad = commentAlignWidth - contentLen;
           if (pad > 0) line += ' '.repeat(pad);
         }
-        line += ' ' + commentToken.value;
+        line += ' ' + commentText(commentTokens);
       }
       return line;
     };
@@ -1120,9 +1143,13 @@ class Formatter {
       return s;
     };
 
-    const firstOnOwnLine = firstOnNewLine === 'always' || (firstOnNewLine === 'onlyIfSubsequentItems' && colsClean.length > 1);
+    const firstOnOwnLine = selectHasComment || firstOnNewLine === 'always' ||
+      (firstOnNewLine === 'onlyIfSubsequentItems' && colsClean.length > 1);
     if (packColumns) {
-      const items = colsClean.map((c, i) => c + colSuffix(i));
+      const items = colsClean.map((c, i) => {
+        const inline = packedComments!.inline[i];
+        return (inline.length ? c + ' ' + inline.join(' ') : c) + colSuffix(i);
+      });
       let head: string;
       let contIndent = clauseIndent;
       if (firstOnOwnLine) {
@@ -1132,13 +1159,13 @@ class Formatter {
         head = selectLine;
         if (this.config.lists.alignSubsequentItemsWithFirstItem) contIndent = ' '.repeat(selectLine.length + 1);
       }
-      lines.push(...this.packItems(head, items, contIndent, listPackMode));
+      lines.push(...this.packItems(head, items, contIndent, listPackMode, packedComments!.endOfLine));
     } else if (firstOnOwnLine) {
       lines.push(selectLine);
       for (let i = 0; i < colsClean.length; i++) {
         if (colComments[i]) lines.push(colComments[i].replace(/\n$/, ''));
         if (leadingCommas && i > 0) {
-          lines.push(clauseIndent.slice(0, -1) + ',' + colsClean[i]);
+          lines.push(clauseIndent.slice(0, -1) + ',' + colWithComment(colsClean[i], colSuffix(i), inlineComments[i]));
         } else {
           lines.push(clauseIndent + colWithComment(colsClean[i], colSuffix(i), inlineComments[i]));
         }
@@ -1159,13 +1186,13 @@ class Formatter {
           if (colComments[0]) {
             lines.push(selectLine);
             lines.push(colComments[0].replace(/\n$/, ''));
-            lines.push(clauseIndent + ' ' + colsClean[0]);
+            lines.push(clauseIndent + ' ' + colWithComment(colsClean[0], '', inlineComments[0]));
           } else {
-            lines.push(selectLine + ' ' + colsClean[0]);
+            lines.push(selectLine + ' ' + colWithComment(colsClean[0], '', inlineComments[0]));
           }
           for (let i = 1; i < colsClean.length; i++) {
             if (colComments[i]) lines.push(colComments[i].replace(/\n$/, ''));
-            lines.push(clauseIndent.slice(0, -1) + ',' + colsClean[i]);
+            lines.push(clauseIndent.slice(0, -1) + ',' + colWithComment(colsClean[i], colSuffix(i), inlineComments[i]));
           }
         } else {
           if (colComments[0]) {
@@ -1517,6 +1544,8 @@ class Formatter {
         if (this.nodeHasComments(node.name)) return true;
         for (const arg of node.args) if (this.nodeHasComments(arg)) return true;
         if (node.closeComments?.length) return true;
+        if (this.tokenHasComments(node.closeParen)) return true;
+        if (node.alias && (this.tokenHasComments(node.alias.asToken) || this.tokenHasComments(node.alias.name))) return true;
         return false;
       }
       case 'identifier': {
@@ -1899,20 +1928,64 @@ class Formatter {
     return out;
   }
 
-  /** Whether a node has comments other than trailing comments on its last token. */
-  private hasInnerComments(node: SqlNode): boolean {
+  /**
+   * Whether a node has comments other than trailing comments on its last
+   * token (and, with `edges`, leading and after-comma comments on its first
+   * token). Those edge comments can be moved to the end of a line; any
+   * other comment would have to stay where it is.
+   */
+  private hasInnerComments(node: SqlNode, edges = false): boolean {
     const last = this.getLastToken(node);
+    const first = edges ? this.getFirstToken(node) : undefined;
     if (!last) return this.nodeHasComments(node);
     const tc = last.trailingComment;
     const tcs = last.trailingComments;
+    const lc = first?.leadingComments;
+    const cc = first?._commaComment;
     last.trailingComment = undefined;
     last.trailingComments = undefined;
+    if (first) {
+      first.leadingComments = undefined;
+      first._commaComment = undefined;
+    }
     try {
       return this.nodeHasComments(node);
     } finally {
       last.trailingComment = tc;
       last.trailingComments = tcs;
+      if (first) {
+        first.leadingComments = lc;
+        first._commaComment = cc;
+      }
     }
+  }
+
+  /**
+   * Take every comment on the edges of each list item and mark it emitted,
+   * so the items format without them. Returns, per item, the single-line
+   * block comments that stay inline after it, and the comments that go at
+   * the end of the line it lands on. A comment on its own line before an
+   * item, or after the comma before it, ends the previous item's line.
+   */
+  private takeListItemComments(items: SqlNode[]): { inline: string[][]; endOfLine: string[][] } {
+    const inline: string[][] = items.map(() => []);
+    const endOfLine: string[][] = items.map(() => []);
+    const take = (c: Token | undefined, into: string[]) => {
+      if (c && !this.emittedComments.has(c)) {
+        this.emittedComments.add(c);
+        into.push(c.value);
+      }
+    };
+    items.forEach((item, i) => {
+      const first = this.getFirstToken(item);
+      const prev = endOfLine[Math.max(0, i - 1)];
+      for (const c of first?.leadingComments ?? []) take(c, prev);
+      take(first?._commaComment, prev);
+      for (const c of this.takeTrailingComments(item)) {
+        (c.startsWith('/*') && !c.includes('\n') ? inline[i] : endOfLine[i]).push(c);
+      }
+    });
+    return { inline, endOfLine };
   }
 
   /** Whether an AND/OR chain should be packed onto lines rather than split per condition. */
