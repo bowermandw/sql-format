@@ -340,3 +340,25 @@ describe('comments in GROUP BY, ORDER BY and SET', () => {
     expect(out).toContain('    COALESCE(b, c /* in */ + 1), -- co\n    d');
   });
 });
+
+describe('comments between function arguments', () => {
+  const EXPANDED = { dml: { collapseShortStatements: false } };
+
+  it('keeps a block comment after a comma inline', () => {
+    expect(formatSQL('SELECT COALESCE(b, /* in */ c) AS x FROM t', EXPANDED)).toContain('SELECT COALESCE(b, /* in */ c) AS x');
+  });
+
+  it('keeps a block comment after a literal argument inline', () => {
+    expect(formatSQL('SELECT COALESCE(1 /* lit */, 2) AS x FROM t', EXPANDED)).toContain('SELECT COALESCE(1 /* lit */, 2) AS x');
+  });
+
+  it('expands the call for a line comment after an argument, keeping the comma', () => {
+    const out = formatSQL('SELECT COALESCE(b -- after b\n, c) AS x FROM t', EXPANDED);
+    expect(out).toContain('COALESCE(\n        b, -- after b\n        c\n    ) AS x');
+  });
+
+  it('expands the call for a line comment after a comma', () => {
+    const out = formatSQL('SELECT COALESCE(b, -- after comma\n c) AS x FROM t', EXPANDED);
+    expect(out).toContain('COALESCE(\n        b, -- after comma\n        c\n    ) AS x');
+  });
+});

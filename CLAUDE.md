@@ -6,7 +6,7 @@ T-SQL formatter driven by RedGate-compatible JSON style configs.
 
 ```bash
 npm run build        # tsc → dist/
-npm run test         # vitest run (750 tests)
+npm run test         # vitest run (754 tests)
 npm run test:watch   # vitest watch mode
 ```
 
@@ -85,7 +85,7 @@ Three-stage pipeline: `SQL Text → Tokenizer → Token[] → Parser → AST (Ba
   - `casing.test.ts`, `identifiers.test.ts`, `datatypes.test.ts`
   - `whitespace.test.ts`, `lists.test.ts`, `dml.test.ts`, `ddl.test.ts`
   - `control-flow.test.ts`, `variables.test.ts`, `case-expressions.test.ts`, `operators.test.ts`
-  - `packing.test.ts` — fill-to-width list and AND/OR condition packing, comments in conditions and list clauses
+  - `packing.test.ts` — fill-to-width list and AND/OR condition packing, comments in conditions, list clauses and function arguments
 
 ## Key Public Functions
 

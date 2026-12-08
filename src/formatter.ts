@@ -3299,9 +3299,40 @@ class Formatter {
 
   private formatFunctionCall(node: FunctionCallNode): string {
     const name = this.formatNode(node.name);
-    const formattedArgs = node.args.map(a => this.isUsingKeywordArg(a)
+
+    // Comments between arguments. Take them before formatting so the
+    // arguments don't print them inline (a `--` comment printed inline would
+    // comment out the rest of the call). Per argument:
+    //  - inlineAfter: single-line block comments right after the argument
+    //  - commaBefore: a single-line block comment after the preceding comma
+    //  - endOfLine: line comments (after the argument, or after the comma
+    //    that follows it) — these force one argument per line
+    const n = node.args.length;
+    const inlineAfter: string[][] = node.args.map(() => []);
+    const commaBefore: string[][] = node.args.map(() => []);
+    const endOfLine: string[][] = node.args.map(() => []);
+    const isInline = (c: string) => c.startsWith('/*') && !c.includes('\n');
+    node.args.forEach((a, i) => {
+      const first = this.getFirstToken(a);
+      const cc = first?._commaComment;
+      if (i > 0 && cc && !this.emittedComments.has(cc)) {
+        this.emittedComments.add(cc);
+        (isInline(cc.value) ? commaBefore[i] : endOfLine[i - 1]).push(cc.value);
+      }
+      for (const c of this.takeTrailingComments(a)) {
+        (isInline(c) ? inlineAfter[i] : endOfLine[i]).push(c);
+      }
+    });
+    const hasLineComments = endOfLine.some(c => c.length > 0);
+    const withComments = (formatted: string, i: number) => {
+      let out = commaBefore[i].length ? commaBefore[i].join(' ') + ' ' + formatted : formatted;
+      if (inlineAfter[i].length) out += ' ' + inlineAfter[i].join(' ');
+      return out;
+    };
+
+    const formattedArgs = node.args.map((a, i) => withComments(this.isUsingKeywordArg(a)
       ? applyCase((a as RawTokenNode).token.value, this.config.casing.reservedKeywords)
-      : this.formatNode(a));
+      : this.formatNode(a), i));
 
     // Build inline string: use space (not comma) before AS keyword args (CAST/TRY_CAST/PARSE/TRY_PARSE etc.)
     const inlineParts: string[] = [];
@@ -3327,7 +3358,7 @@ class Formatter {
         2 + this.formatOrderBy(wg.orderBy, undefined, true).length + 1;
     }
     if (node.overClause) suffixLength += 1 + this.formatOverClause(node.overClause).length;
-    const needsExpand = hasCloseComments ||
+    const needsExpand = hasCloseComments || hasLineComments ||
       formattedArgs.some(a => a.includes('\n')) ||
       (this.config.whitespace.wrapLongLines &&
        inline.length + indentWidth + suffixLength > this.config.whitespace.wrapLinesLongerThan &&
@@ -3346,13 +3377,15 @@ class Formatter {
         if (a.type === 'expression') {
           formatted = this.wrapExpression(a, this.indent + 1);
         }
+        formatted = withComments(formatted, i);
         // No comma before/after AS/USING keyword args
-        const useComma = i < node.args.length - 1 &&
+        const useComma = i < n - 1 &&
           !this.isAsKeywordArg(node.args[i + 1]) && !this.isAsKeywordArg(a);
         const comma = useComma ? ',' : '';
         // First line needs innerIndent; subsequent lines already have absolute indentation
         const lines = (innerIndent + formatted).split('\n');
         lines[lines.length - 1] += comma;
+        if (endOfLine[i].length) lines[lines.length - 1] += ' ' + endOfLine[i].join(' ');
         return lines.join('\n');
       });
       const closeCommentStr = this.formatCloseComments(node.closeComments, this.indent);
