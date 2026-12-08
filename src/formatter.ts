@@ -923,8 +923,16 @@ class Formatter {
     // matters, but its width already includes baked-in indentation.  We
     // normalise every width to "characters after the clause indent" so
     // single-line and multi-line items are compared on equal footing.
+    // Packed column lists fill each line up to the wrap column instead of
+    // placing one column per line. Comments and leading commas need the
+    // one-per-line layout, so they fall back to it.
+    const listPackMode = this.packMode(this.config.lists.placeSubsequentItemsOnNewLines);
+    const packColumns = listPackMode !== 'always' &&
+      !this.config.lists.commas.placeCommasBeforeItems &&
+      !node.columns.some(c => this.nodeHasComments(c) || (c as any)._expression?._parenLeadingComments?.length);
+
     let aliasAlignWidth: number | undefined;
-    if (this.config.lists.alignAliases) {
+    if (this.config.lists.alignAliases && !packColumns) {
       // Width measurement formats expressions purely to size them; it must not
       // consume comments (e.g. leading comments on a column), or the real
       // render below would skip them as already-emitted and drop them.
@@ -1068,7 +1076,20 @@ class Formatter {
       return s;
     };
 
-    if (firstOnNewLine === 'always' || (firstOnNewLine === 'onlyIfSubsequentItems' && colsClean.length > 1)) {
+    const firstOnOwnLine = firstOnNewLine === 'always' || (firstOnNewLine === 'onlyIfSubsequentItems' && colsClean.length > 1);
+    if (packColumns) {
+      const items = colsClean.map((c, i) => c + colSuffix(i));
+      let head: string;
+      let contIndent = clauseIndent;
+      if (firstOnOwnLine) {
+        lines.push(selectLine);
+        head = clauseIndent;
+      } else {
+        head = selectLine;
+        if (this.config.lists.alignSubsequentItemsWithFirstItem) contIndent = ' '.repeat(selectLine.length + 1);
+      }
+      lines.push(...this.packItems(head, items, contIndent, listPackMode));
+    } else if (firstOnOwnLine) {
       lines.push(selectLine);
       for (let i = 0; i < colsClean.length; i++) {
         if (colComments[i]) lines.push(colComments[i].replace(/\n$/, ''));
@@ -1127,8 +1148,11 @@ class Formatter {
     if (node.from) {
       const fromComments = this.formatTokenLeadingComments(node.from.token, baseIndent);
       if (fromComments) lines.push(fromComments.trimEnd());
-      lines.push(indent + this.kw('FROM'));
       const source = node.from.source;
+      const fromInline = this.inlineClause(this.config.dml.listItems.placeFromTableOnNewLine) &&
+        !this.tokenHasComments(node.from.token) &&
+        !(source.type === 'parenGroup' && source.inner.length === 1 && source.inner[0].type === 'select');
+      if (!fromInline) lines.push(indent + this.kw('FROM'));
 
       // Compute table alias alignment width across FROM source and JOINs
       let tableAlignWidth: number | undefined;
@@ -1150,7 +1174,12 @@ class Formatter {
         if (maxWidth > 0) tableAlignWidth = maxWidth;
       }
 
-      if (source.type === 'parenGroup' && source.inner.length === 1 && source.inner[0].type === 'select') {
+      if (fromInline) {
+        const savedIndent = this.indent;
+        this.indent = baseIndent + 1;
+        lines.push(indent + this.kw('FROM') + ' ' + this.formatNode(source));
+        this.indent = savedIndent;
+      } else if (source.type === 'parenGroup' && source.inner.length === 1 && source.inner[0].type === 'select') {
         lines.push(clauseIndent + this.formatParenGroup(source, baseIndent + 1));
       } else if (tableAlignWidth !== undefined && source.type === 'identifier') {
         lines.push(clauseIndent + this.formatIdentifier(source as IdentifierNode, tableAlignWidth));
@@ -1210,6 +1239,70 @@ class Formatter {
     }
 
     return lines.join('\n');
+  }
+
+  /**
+   * Map a RedGate "place items on new lines" setting to a packing mode:
+   * 'always' = one item per line (legacy), 'never' = all items on one line,
+   * 'wrap' = fill each line up to wrapLinesLongerThan, then wrap.
+   */
+  private packMode(setting: string | undefined): 'always' | 'never' | 'wrap' {
+    if (setting === 'never') return 'never';
+    if (setting === 'ifLongerThanWrapColumn' || setting === 'ifLongerThanMaxLineLength') {
+      return this.config.whitespace.wrapLongLines ? 'wrap' : 'never';
+    }
+    return 'always';
+  }
+
+  /** Whether a "place X on new line" clause setting keeps X on the keyword's line. */
+  private inlineClause(setting: string | undefined): boolean {
+    return setting === 'never' || setting === 'ifLongerThanWrapColumn' || setting === 'ifLongerThanMaxLineLength';
+  }
+
+  /**
+   * Pack pre-formatted items onto lines. `head` is the start of the first line
+   * (a keyword line such as "    SELECT", or pure indentation when the first
+   * item goes on its own line). Items are joined with a single space, so list
+   * items carry their own trailing comma and condition items their leading
+   * AND/OR. Continuation lines start with `contIndent`. Multi-line items
+   * always start a fresh line, and packing resumes after their last line.
+   */
+  private packItems(head: string, items: string[], contIndent: string, mode: 'always' | 'never' | 'wrap'): string[] {
+    const max = this.config.whitespace.wrapLinesLongerThan;
+    const lines: string[] = [];
+    let cur = head;
+    let placed = false;
+    const join = (line: string, item: string) => /\S/.test(line) ? line + ' ' + item : line + item;
+    for (const item of items) {
+      const multi = item.includes('\n');
+      const firstPart = multi ? item.slice(0, item.indexOf('\n')) : item;
+      const mustBreak = placed && (
+        mode === 'always' ||
+        multi ||
+        (mode === 'wrap' && join(cur, firstPart).length > max)
+      );
+      if (mustBreak) {
+        lines.push(cur);
+        cur = contIndent;
+      }
+      const combined = join(cur, item);
+      if (multi) {
+        const parts = combined.split('\n');
+        lines.push(...parts.slice(0, -1));
+        cur = parts[parts.length - 1];
+      } else {
+        cur = combined;
+      }
+      placed = true;
+      // A multi-line item ends its own line so the next item starts fresh.
+      if (multi && mode !== 'never') {
+        lines.push(cur);
+        cur = contIndent;
+        placed = false;
+      }
+    }
+    if (/\S/.test(cur) || lines.length === 0) lines.push(cur);
+    return lines;
   }
 
   /** Check if a token has any comments (leading or trailing). */
@@ -1626,9 +1719,20 @@ class Formatter {
       const condStr = hasComments ? '' : this.formatNode(node.on.condition);
       this.indent = savedIndent;
       const onLine = onIndent + onPrefix + condStr;
+      const maxLen = this.config.whitespace.wrapLinesLongerThan;
 
-      if (this.config.whitespace.wrapLongLines && (hasComments || onLine.length > this.config.whitespace.wrapLinesLongerThan)) {
-        const condFormatted = this.config.operators.comparison.align
+      // on.placeOnNewLine = false: keep ON with the join table when it fits.
+      if (!this.config.joinStatements.on.placeOnNewLine && !hasComments && !line.includes('\n')) {
+        const sameLine = line + ' ' + onPrefix + condStr;
+        if (!this.config.whitespace.wrapLongLines || sameLine.length <= maxLen) {
+          return sameLine;
+        }
+      }
+
+      if (this.config.whitespace.wrapLongLines && (hasComments || onLine.length > maxLen)) {
+        const condFormatted = this.shouldPackCondition(node.on.condition)
+          ? this.formatCondition(node.on.condition, bi + 2, onIndent.length + onPrefix.length)
+          : this.config.operators.comparison.align
           ? this.formatConditionAligned(node.on.condition, bi + 2, onPrefix.length)
           : this.formatCondition(node.on.condition, bi + 2);
         line += '\n' + onIndent + onPrefix + condFormatted;
@@ -1659,21 +1763,63 @@ class Formatter {
     this.indent = bi + 1;
     const comments = this.formatLeadingComments(node.condition);
     this.indent = savedIndent;
+    if (this.inlineClause(this.config.dml.listItems.placeWhereConditionOnNewLine) &&
+        !comments && !this.tokenHasComments(node.token)) {
+      const head = indent + this.kwToken(node.token) + ' ';
+      return head + this.formatCondition(node.condition, bi + 1, head.length);
+    }
     const condStr = this.formatCondition(node.condition, bi + 1);
     return indent + this.kwTokenWithComments(node.token) + '\n' + (comments || '') + clauseIndent + condStr;
   }
 
-  private formatCondition(node: SqlNode, indentLevel: number): string {
+  /**
+   * Format a condition whose first line continues text already on the line.
+   * `startCol` is the column the condition starts at (defaults to the indent
+   * of `indentLevel`); packed AND/OR chains use it to measure the first line.
+   */
+  private formatCondition(node: SqlNode, indentLevel: number, startCol?: number): string {
     // If this node was parenthesized in the source, format the inner expression
     // and wrap it in parens to preserve grouping
     if ((node as any)._parenthesized) {
-      const inner = this.formatConditionInner(node, indentLevel);
+      const inner = this.formatConditionInner(node, indentLevel, startCol === undefined ? undefined : startCol + 1);
       return '(' + inner + ')';
     }
-    return this.formatConditionInner(node, indentLevel);
+    return this.formatConditionInner(node, indentLevel, startCol);
   }
 
-  private formatConditionInner(node: SqlNode, indentLevel: number): string {
+  /** Whether an AND/OR chain should be packed onto lines rather than split per condition. */
+  private shouldPackCondition(node: SqlNode): boolean {
+    if (this.packMode(this.config.operators.andOr.placeOnNewLine) === 'always') return false;
+    if (node.type !== 'expression') return false;
+    const opUpper = (node as ExpressionNode).operator.value.toUpperCase();
+    return (opUpper === 'AND' || opUpper === 'OR') && !this.nodeHasComments(node);
+  }
+
+  /**
+   * Pack an AND/OR chain: conditions fill each line up to the wrap column,
+   * each continuation line starting with its AND/OR keyword.
+   */
+  private formatConditionPacked(node: SqlNode, indentLevel: number, startCol: number): string {
+    const chain: { node: SqlNode; op: string; opComments: string; parenthesized: boolean }[] = [];
+    this.collectConditionChain(node, chain, indentLevel);
+    const prevIndent = this.indent;
+    this.indent = indentLevel;
+    const items = chain.map(item => {
+      let formatted = this.formatNode(item.node);
+      if (item.parenthesized) formatted = '(' + formatted + ')';
+      return item.op ? this.kw(item.op) + ' ' + formatted : formatted;
+    });
+    this.indent = prevIndent;
+    const mode = this.packMode(this.config.operators.andOr.placeOnNewLine);
+    const lines = this.packItems(' '.repeat(startCol), items, this.indentStr(indentLevel), mode);
+    lines[0] = lines[0].slice(startCol);
+    return lines.join('\n');
+  }
+
+  private formatConditionInner(node: SqlNode, indentLevel: number, startCol?: number): string {
+    if (this.shouldPackCondition(node)) {
+      return this.formatConditionPacked(node, indentLevel, startCol ?? this.indentStr(indentLevel).length);
+    }
     if (node.type === 'expression') {
       const expr = node as ExpressionNode;
       const opUpper = expr.operator.value.toUpperCase();
@@ -1816,6 +1962,27 @@ class Formatter {
     items.push({ node, op: '', opComments: '', parenthesized });
   }
 
+  /**
+   * Lay out a keyword-led list clause (GROUP BY, ORDER BY, SET) honouring
+   * the inline-first-item setting and the list packing mode. Returns null
+   * when the legacy one-item-per-line layout should be used instead.
+   */
+  private formatPackedClause(keyword: string, items: string[], bi: number, inlineFirst: boolean): string[] | null {
+    const mode = this.packMode(this.config.lists.placeSubsequentItemsOnNewLines);
+    if (!inlineFirst && mode === 'always') return null;
+    const indent = this.indentStr(bi);
+    const clauseIndent = this.indentStr(bi + 1);
+    const withCommas = items.map((it, i) => i < items.length - 1 ? it + ',' : it);
+    if (inlineFirst) {
+      const head = indent + keyword;
+      const contIndent = this.config.lists.alignSubsequentItemsWithFirstItem
+        ? ' '.repeat(head.length + 1)
+        : clauseIndent;
+      return this.packItems(head, withCommas, contIndent, mode);
+    }
+    return [indent + keyword, ...this.packItems(clauseIndent, withCommas, clauseIndent, mode)];
+  }
+
   // --- GROUP BY ---
 
   formatGroupBy(node: GroupByNode, baseIndent?: number): string {
@@ -1825,6 +1992,18 @@ class Formatter {
     const lines: string[] = [indent + this.kw('GROUP') + ' ' + this.kw('BY')];
     const savedIndent = this.indent;
     this.indent = bi + 1;
+    if (!node.items.some(it => this.nodeHasComments(it))) {
+      const packed = this.formatPackedClause(
+        this.kw('GROUP') + ' ' + this.kw('BY'),
+        node.items.map(it => this.formatNode(it)),
+        bi,
+        this.inlineClause(this.config.dml.listItems.placeGroupByAndOrderByOnNewLine),
+      );
+      if (packed) {
+        this.indent = savedIndent;
+        return packed.join('\n');
+      }
+    }
     for (let i = 0; i < node.items.length; i++) {
       const comments = this.formatLeadingComments(node.items[i]);
       if (comments) lines.push(comments.replace(/\n$/, ''));
@@ -1857,10 +2036,19 @@ class Formatter {
     const bi = baseIndent ?? this.indent;
     const indent = this.indentStr(bi);
     const clauseIndent = this.indentStr(bi + 1);
-    const lines: string[] = [indent + this.kw('ORDER') + ' ' + this.kw('BY')];
+    let lines: string[] = [indent + this.kw('ORDER') + ' ' + this.kw('BY')];
     const savedIndent = this.indent;
     this.indent = bi + 1;
-    for (let i = 0; i < node.items.length; i++) {
+    const packed = node.items.some(it => this.nodeHasComments(it.expr) || this.tokenHasComments(it.direction))
+      ? null
+      : this.formatPackedClause(
+          this.kw('ORDER') + ' ' + this.kw('BY'),
+          node.items.map(it => this.formatNode(it.expr) + (it.direction ? ' ' + this.kw(it.direction.value) : '')),
+          bi,
+          this.inlineClause(this.config.dml.listItems.placeGroupByAndOrderByOnNewLine),
+        );
+    if (packed) lines = packed;
+    for (let i = 0; i < node.items.length && !packed; i++) {
       const comments = this.formatLeadingComments(node.items[i].expr);
       if (comments) lines.push(comments.replace(/\n$/, ''));
       let item = this.formatNode(node.items[i].expr);
@@ -1893,6 +2081,14 @@ class Formatter {
     this.indent = bi + 1;
     const comments = this.formatLeadingComments(node.condition);
     this.indent = savedIndent;
+    if (this.inlineClause(this.config.dml.listItems.placeWhereConditionOnNewLine) &&
+        !comments && !this.tokenHasComments(node.token)) {
+      const head = indent + this.kw('HAVING') + ' ';
+      return head + this.formatCondition(node.condition, bi + 1, head.length);
+    }
+    if (this.shouldPackCondition(node.condition)) {
+      return indent + this.kw('HAVING') + '\n' + (comments || '') + clauseIndent + this.formatCondition(node.condition, bi + 1);
+    }
     return indent + this.kw('HAVING') + '\n' + (comments || '') + clauseIndent + this.formatNode(node.condition);
   }
 
@@ -2055,11 +2251,22 @@ class Formatter {
     const lines: string[] = [];
 
     lines.push(indent + this.kw('UPDATE') + ' ' + this.formatNode(node.target));
-    lines.push(indent + this.kw('SET'));
-    for (let i = 0; i < node.assignments.length; i++) {
-      const a = node.assignments[i];
-      const comma = i < node.assignments.length - 1 ? ',' : '';
-      lines.push(clauseIndent + this.formatNode(a.column) + ' = ' + this.formatNode(a.value) + comma);
+    const assignments = node.assignments.map(a => this.formatNode(a.column) + ' = ' + this.formatNode(a.value));
+    const packedSet = this.formatPackedClause(
+      this.kw('SET'),
+      assignments,
+      this.indent,
+      this.packMode(this.config.lists.placeSubsequentItemsOnNewLines) !== 'always' &&
+        this.config.lists.placeFirstItemOnNewLine !== 'always',
+    );
+    if (packedSet) {
+      lines.push(...packedSet);
+    } else {
+      lines.push(indent + this.kw('SET'));
+      for (let i = 0; i < assignments.length; i++) {
+        const comma = i < assignments.length - 1 ? ',' : '';
+        lines.push(clauseIndent + assignments[i] + comma);
+      }
     }
 
     if (node.from) {

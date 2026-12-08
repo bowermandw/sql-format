@@ -1,0 +1,68 @@
+{
+  "metadata": {
+    "id": "b3c1e0a2-7d4f-4e8a-9c21-5f6d0e2a1b77",
+    "name": "Wrap100"
+  },
+  "whitespace": {
+    "wrapLongLines": true,
+    "wrapLinesLongerThan": 100
+  },
+  "lists": {
+    "placeFirstItemOnNewLine": "never",
+    "placeSubsequentItemsOnNewLines": "ifLongerThanWrapColumn",
+    "alignSubsequentItemsWithFirstItem": false,
+    "alignAliases": false,
+    "alignComments": false
+  },
+  "parentheses": {
+    "collapseShortParenthesisContents": true,
+    "collapseParenthesesShorterThan": 100
+  },
+  "casing": {
+    "reservedKeywords": "uppercase",
+    "builtInFunctions": "uppercase",
+    "builtInDataTypes": "uppercase",
+    "globalVariables": "uppercase",
+    "useObjectDefinitionCase": true
+  },
+  "dml": {
+    "collapseShortStatements": true,
+    "collapseStatementsShorterThan": 100,
+    "collapseShortSubqueries": true,
+    "collapseSubqueriesShorterThan": 100,
+    "listItems": {
+      "placeFromTableOnNewLine": "never",
+      "placeWhereConditionOnNewLine": "never",
+      "placeGroupByAndOrderByOnNewLine": "never"
+    }
+  },
+  "ddl": {
+    "collapseShortStatements": true,
+    "collapseStatementsShorterThan": 100
+  },
+  "controlFlow": {
+    "collapseShortStatements": true,
+    "collapseStatementsShorterThan": 100
+  },
+  "joinStatements": {
+    "on": {
+      "placeOnNewLine": false
+    }
+  },
+  "caseExpressions": {
+    "collapseShortCaseExpressions": true,
+    "collapseCaseExpressionsShorterThan": 100
+  },
+  "operators": {
+    "comparison": {
+      "align": false
+    },
+    "andOr": {
+      "placeOnNewLine": "ifLongerThanWrapColumn"
+    },
+    "in": {
+      "placeFirstValueOnNewLine": "never",
+      "placeSubsequentValuesOnNewLines": "ifLongerThanMaxLineLength"
+    }
+  }
+}
